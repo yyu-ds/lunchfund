@@ -6,10 +6,11 @@ import time
 import traceback
 from datetime import date, datetime, timedelta
 from email.message import EmailMessage
+from html import escape
 from pathlib import Path
 from statistics import mean
 from dotenv import load_dotenv
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 
 load_dotenv()
 
@@ -96,7 +97,87 @@ def hide_notices(route):
     route.fulfill(response=response, json={**body, "Messages": []})
 
 
-def scrape_balances(headless=True):
+def login(page, user, password):
+    """Log in to PaySchools Central and wait for the dashboard."""
+    print("Navigating to PaySchools Central...")
+    page.goto("https://www.payschoolscentral.com/")
+
+    # PaySchools now uses a two-step login: email -> Continue -> password
+    print("Logging in (step 1: email)...")
+    page.locator("#emailInputSsoDesktop, input[name='Email']:visible").first.fill(user)
+    page.locator("button:has-text('Continue'):visible").first.click()
+
+    print("Logging in (step 2: password)...")
+    page.locator("#passwordInputDesktop").wait_for(state="visible", timeout=20000)
+    email_step2 = page.locator("#emailInputDesktop")
+    if email_step2.count() and not email_step2.input_value():
+        email_step2.fill(user)
+    page.locator("#passwordInputDesktop").fill(password)
+    page.locator("button:text-is('Login'):visible").first.click()
+
+    print("Waiting for dashboard to load...")
+    # Wait for the meals table to have actual data rows (not just the header)
+    page.wait_for_selector("app-meals td", timeout=30000)
+    print("Dashboard loaded.")
+
+
+def choose_option(page, form, control, option_text):
+    """Pick an option in one of the report form's dropdowns, unless it's already picked."""
+    select = form.locator(f"mat-select[formcontrolname='{control}']")
+    select.click()
+    option = page.locator("mat-option").filter(has_text=option_text).first
+    option.wait_for()
+    # Clicking a selected option in a multi-select would clear it
+    if option.get_attribute("aria-selected") != "true":
+        option.click()
+    if select.get_attribute("aria-expanded") == "true":
+        page.keyboard.press("Escape")
+    expect(select).to_have_attribute("aria-expanded", "false")
+    expect(select.locator(".mat-mdc-select-value")).to_contain_text(option_text)
+
+
+def parse_meals(report):
+    """Flatten the report into [{"date", "kid", "name", "quantity", "price", "is_meal"}, ...]."""
+    items = []
+    for sale in sorted(report["ReportDataList"] or [], key=lambda s: s["SaleDate"]):
+        full_name = " ".join(f"{sale['FName']} {sale['LName']}".split())
+        kid = next((k for k in KIDS if k.lower() == full_name.lower()), None)
+        if not kid:
+            continue
+        for item in sale["ItemDataList"] or []:
+            items.append({
+                "date": sale["SaleDate"][:10],
+                "kid": kid,
+                # Descriptions end with the price, e.g. "Fresh Fruit Smoothie 3.85"
+                "name": re.sub(r"\s+\d+\.\d{2}$", "", item["ItemDescription"].strip()),
+                "quantity": item["Quantity"],
+                "price": item["PriceEach"],
+                "is_meal": item["IsMeal"] == "Y",
+            })
+    return items
+
+
+def scrape_meals(page):
+    """Run Reports > Meal/A La Carte Activity Report for all kids over the last 30 days."""
+    print("Generating meal activity report...")
+    page.locator("span:text-is('Reports'):visible").first.click()
+    form = page.locator("form.meal-report")
+    form.wait_for()
+    choose_option(page, form, "districts", "All")
+    choose_option(page, form, "students", "All")
+    choose_option(page, form, "mealReportType", "Meal/A La Carte Activity Report")
+    choose_option(page, form, "mealDateType", "30 days")
+
+    # The page loads the report as JSON, so read that instead of expanding table rows
+    with page.expect_response("**/Patron/GetMealActivityReport") as response_info:
+        form.locator("button[type='submit']").click()
+    meals = parse_meals(response_info.value.json())
+    print(f"Meal report loaded ({len(meals)} items in the last 30 days).")
+    return meals
+
+
+def scrape_account(headless=True):
+    """Returns (balances, meals); meals is None if the meal report couldn't be read."""
     user = os.environ.get("PAYSCHOOLS_USER")
     password = os.environ.get("PAYSCHOOLS_PASS")
 
@@ -104,6 +185,7 @@ def scrape_balances(headless=True):
         raise RuntimeError("Missing PAYSCHOOLS_USER/PAYSCHOOLS_PASS in .env")
 
     balances = {}
+    meals = None
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=headless)
         page = browser.new_page()
@@ -111,26 +193,7 @@ def scrape_balances(headless=True):
         page.route("**/Messaging/Get*Messages", hide_notices)
 
         try:
-            print("Navigating to PaySchools Central...")
-            page.goto("https://www.payschoolscentral.com/")
-
-            # PaySchools now uses a two-step login: email -> Continue -> password
-            print("Logging in (step 1: email)...")
-            page.locator("#emailInputSsoDesktop, input[name='Email']:visible").first.fill(user)
-            page.locator("button:has-text('Continue'):visible").first.click()
-
-            print("Logging in (step 2: password)...")
-            page.locator("#passwordInputDesktop").wait_for(state="visible", timeout=20000)
-            email_step2 = page.locator("#emailInputDesktop")
-            if email_step2.count() and not email_step2.input_value():
-                email_step2.fill(user)
-            page.locator("#passwordInputDesktop").fill(password)
-            page.locator("button:text-is('Login'):visible").first.click()
-
-            print("Waiting for dashboard to load...")
-            # Wait for the meals table to have actual data rows (not just the header)
-            page.wait_for_selector("app-meals td", timeout=30000)
-            print("Dashboard loaded.")
+            login(page, user, password)
 
             with open(BASE_DIR / "dashboard_text.txt", "w", encoding="utf-8") as f:
                 f.write(page.locator("body").inner_text())
@@ -165,6 +228,14 @@ def scrape_balances(headless=True):
                 if kid not in balances:
                     print(f"Could not find Cafeteria Balance for {kid} via DOM selectors.")
 
+            if balances:
+                # Meal details are a bonus: never lose the balance email over them
+                try:
+                    meals = scrape_meals(page)
+                except Exception as e:
+                    print(f"Could not read the meal report: {e}")
+                    page.screenshot(path=str(BASE_DIR / "meal_report_error.png"))
+
         except Exception:
             page.screenshot(path=str(BASE_DIR / "error_screenshot.png"))
             print("Saved error_screenshot.png for debugging.")
@@ -172,7 +243,7 @@ def scrape_balances(headless=True):
         finally:
             browser.close()
 
-    return balances
+    return balances, meals
 
 
 def scrape_with_retries(headless=True):
@@ -182,13 +253,13 @@ def scrape_with_retries(headless=True):
 
     for attempt in range(1, max_retries + 1):
         try:
-            balances = scrape_balances(headless=headless)
+            balances, meals = scrape_account(headless=headless)
             if not balances:
                 raise RuntimeError(
                     "Scrape finished but no balances were found — the dashboard layout "
                     "may have changed. See dashboard_source.html / error_screenshot.png."
                 )
-            return balances
+            return balances, meals
         except Exception as e:
             print(f"Scrape failed (attempt {attempt}/{max_retries}): {e}")
             if attempt == max_retries:
@@ -295,7 +366,53 @@ def trend_chart_html(history, kid, days=30):
     )
 
 
-def build_report(history, balances, spending, missing_kids, today, since_label):
+def meal_details(meals, kid, spent, start, today):
+    """What the kid bought from `start` to `today`, as (plain_text, html)."""
+    if meals is None:
+        if spent <= 0:
+            return "", ""
+        note = "Meal details unavailable today."
+        return f"  {note}\n", f'<div style="color:#888;font-size:13px;">{note}</div>'
+
+    bought = [
+        m for m in meals
+        if m["kid"] == kid and start.isoformat() <= m["date"] <= today.isoformat()
+    ]
+    text, rows = "", ""
+    for m in bought:
+        label = m["name"]
+        if m["quantity"] != 1:
+            label += f" x{m['quantity']:g}"
+        if start < today:
+            label = f"{date.fromisoformat(m['date']):%b %d}: {label}"
+        cost = f"${m['quantity'] * m['price']:.2f}"
+        extra = "" if m["is_meal"] else " (extra)"
+        text += f"    - {label}{extra}: {cost}\n"
+        extra_html = "" if m["is_meal"] else ' <span style="color:#d35400;">(extra)</span>'
+        rows += (
+            f'<tr><td style="padding:2px 16px 2px 0;">{escape(label)}{extra_html}</td>'
+            f'<td style="padding:2px 0;text-align:right;">{cost}</td></tr>'
+        )
+
+    # E.g. something bought after the previous run, or a sale not in the report yet
+    unlisted = round(spent - sum(m["quantity"] * m["price"] for m in bought), 2)
+    if unlisted > 0:
+        text += f"    - Not itemized: ${unlisted:.2f}\n"
+        rows += (
+            '<tr><td style="padding:2px 16px 2px 0;color:#888;">Not itemized</td>'
+            f'<td style="padding:2px 0;text-align:right;color:#888;">${unlisted:.2f}</td></tr>'
+        )
+    if not rows:
+        return "", ""
+    return (
+        f"  Bought:\n{text}",
+        f'<table cellpadding="0" cellspacing="0" style="font-size:13px;color:#444;'
+        f'margin:6px 0;">{rows}</table>',
+    )
+
+
+def build_report(history, balances, spending, missing_kids, today, since_label,
+                 meals, meals_start):
     """Returns (subject, plain_text_body, html_body)."""
     low_alerts = []
     text = f"PaySchools Lunch Balance Summary — {today:%A, %b %d, %Y}\n\n"
@@ -321,6 +438,8 @@ def build_report(history, balances, spending, missing_kids, today, since_label):
             low_alerts.append(f"{kid.split()[0]} ${balance:.2f}")
 
         text += f"{kid}:\n  Current Balance: ${balance:.2f}\n  {spent_line}\n"
+        meals_text, meals_html = meal_details(meals, kid, spent, meals_start, today)
+        text += meals_text
         if days_left_line:
             text += f"  {days_left_line}\n"
         if balance < LOW_BALANCE_THRESHOLD:
@@ -343,6 +462,7 @@ def build_report(history, balances, spending, missing_kids, today, since_label):
           <div style="font-size:15px;font-weight:bold;color:{color};">{kid}</div>
           <div style="font-size:26px;font-weight:bold;margin:4px 0;">${balance:.2f}</div>
           <div style="font-size:14px;color:#444;">{spent_line}</div>
+          {meals_html}
           {days_html}{warn_html}
           {trend_chart_html(history, kid)}
         </div>"""
@@ -425,7 +545,7 @@ def build_report(history, balances, spending, missing_kids, today, since_label):
 def run_job(headless=True, force_send=False):
     print("Running PaySchools Scraper Job...")
     try:
-        balances = scrape_with_retries(headless=headless)
+        balances, meals = scrape_with_retries(headless=headless)
     except Exception:
         error_text = traceback.format_exc()
         print(error_text)
@@ -437,10 +557,12 @@ def run_job(headless=True, force_send=False):
     today_str = today.isoformat()
 
     since_label = "today"
+    meals_start = today
     if history.get("last_updated"):
         last = date.fromisoformat(history["last_updated"])
         if (today - last).days > 1:
             since_label = f"since {last:%b %d}"
+            meals_start = last + timedelta(days=1)
 
     spending = {}
     for kid, balance in balances.items():
@@ -455,7 +577,8 @@ def run_job(headless=True, force_send=False):
     save_history(history)
 
     subject, text, html = build_report(
-        history, balances, spending, missing_kids, today, since_label
+        history, balances, spending, missing_kids, today, since_label,
+        meals, meals_start,
     )
     print(text)
 
