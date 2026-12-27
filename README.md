@@ -7,6 +7,7 @@ A Python application using Playwright to automatically track and monitor daily s
 ## Features
 
 - **Daily balance email** — HTML with per-kid cards and a 30-day balance trend chart (plus a plain-text fallback), including the classic "who spent more" subject line.
+- **Meal details** — each kid's card lists what they bought, taken from the site's Meal/A La Carte Activity Report, with anything beyond the standard lunch marked "(extra)". If that report can't be read, the balance email still goes out and says so.
 - **Popup handling and retries** — PaySchools notice popups are kept from opening in the scraper's browser (the text is logged to `cron.log`, and they still appear when you log in yourself), and a failed scrape logs in again up to 3 more times, 10 minutes apart.
 - **Failure alerts** — if the scrape still breaks after retrying (login change, layout change, timeout), you get a 🚨 email with the error and debug screenshots instead of silence.
 - **Spending history** — every run appends a dated record to `history.json` (up to a year kept), powering the trends and recaps below.
